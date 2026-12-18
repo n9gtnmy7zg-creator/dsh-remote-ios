@@ -1,0 +1,167 @@
+name: iOS
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "上传签名包到 TestFlight（需要配置 Secrets）"
+        type: boolean
+        default: false
+      screenshots:
+        description: "生成 App Store 6.7 英寸截图（1290×2796）"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 模拟器编译
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+      - name: 编译（无需签名）
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project DSHRemote.xcodeproj \
+            -scheme DSHRemote \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: 单元测试（配对链接解析与 Markdown 分段，信息性）
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project DSHRemote.xcodeproj \
+            -scheme DSHRemote \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+  screenshots:
+    name: 生成 App Store 截图
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.screenshots == true
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+      - name: 编译模拟器 App
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project DSHRemote.xcodeproj \
+            -scheme DSHRemote \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone 16 Plus' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: 启动模拟器并截图
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "iPhone 16 Plus" || true
+          xcrun simctl bootstatus "iPhone 16 Plus" -b
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/DSHRemote.app"
+          xcrun simctl install "iPhone 16 Plus" "$APP"
+          mkdir -p screenshots
+          shoot() {
+            xcrun simctl terminate "iPhone 16 Plus" com.dshremote.app 2>/dev/null || true
+            xcrun simctl launch "iPhone 16 Plus" com.dshremote.app -screenshotDemo YES -screen "$1"
+            sleep 4
+            xcrun simctl io "iPhone 16 Plus" screenshot "screenshots/$2.png"
+          }
+          shoot sessions 01-sessions
+          shoot chat 02-chat
+          shoot approvals 03-approvals
+          shoot questions 04-questions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-store-screenshots
+          path: screenshots
+
+  release:
+    name: 归档并上传 TestFlight
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.upload == true
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+      - name: 写入 App Store Connect API Key
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          python3 - "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" <<'PY'
+          import base64, os, sys
+          open(sys.argv[1], "wb").write(base64.b64decode(os.environ["ASC_PRIVATE_KEY_B64"]))
+          PY
+          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          echo "AUTH_KEY_PATH=$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+      - name: Archive
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project DSHRemote.xcodeproj \
+            -scheme DSHRemote \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/DSHRemote.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$AUTH_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            archive
+      - name: Export IPA
+        run: |
+          set -euo pipefail
+          sed "s/__TEAM_ID__/${APPLE_TEAM_ID}/" ExportOptions.plist > "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$RUNNER_TEMP/DSHRemote.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$AUTH_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: Upload to TestFlight
+        run: |
+          set -euo pipefail
+          xcrun altool --upload-app \
+            -f "$RUNNER_TEMP/export/DSHRemote.ipa" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" \
+            --verbose

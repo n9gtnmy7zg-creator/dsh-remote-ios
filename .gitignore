@@ -1,1 +1,9 @@
-# bootstrap
+.DS_Store
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.ipa
+*.dSYM.zip
+*.dSYM
+.swiftpm/
